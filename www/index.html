@@ -390,9 +390,65 @@
   const TOTAL_AREA = Object.values(AREA_BY_ID).reduce((a, b) => a + b, 0) || 1;
 
   const PALETTE = [
-    '#e11d48','#2563eb','#d97706','#7c3aed','#059669','#db2777',
-    '#0284c7','#65a30d','#ea580c','#4f46e5','#0d9488','#ca8a04'
+    '#e11d48', '#2563eb', '#16a34a', '#d97706', '#7c3aed', '#0891b2',
+    '#db2777', '#65a30d', '#ea580c', '#4f46e5', '#0d9488', '#ca8a04',
+    '#dc2626', '#1d4ed8', '#059669', '#f59e0b', '#9333ea', '#0284c7',
+    '#e11d90', '#84cc16', '#f97316', '#6366f1', '#14b8a6', '#eab308'
   ];
+
+  function assignGraphColors(regionList) {
+    const sorted = [...regionList].sort((a, b) => (b.neighbors?.length || 0) - (a.neighbors?.length || 0));
+    const colMap = {};
+    for (const r of sorted) {
+      const used = new Set();
+      for (const nid of (r.neighbors || [])) {
+        if (colMap[nid]) used.add(colMap[nid]);
+      }
+      // Prefer a color not used by 1-hop neighbors (and try to avoid 2-hop neighbors too)
+      const used2 = new Set(used);
+      for (const nid of (r.neighbors || [])) {
+        const nr = BY_ID[nid];
+        if (!nr) continue;
+        for (const n2 of (nr.neighbors || [])) {
+          if (colMap[n2]) used2.add(colMap[n2]);
+        }
+      }
+      let pick = PALETTE.find(c => !used2.has(c)) || PALETTE.find(c => !used.has(c));
+      if (!pick) pick = PALETTE[0];
+      colMap[r.id] = pick;
+    }
+    return colMap;
+  }
+
+  function fixAdjacentColorCollisions() {
+    const counts = getCounts();
+    const adj = {};
+    for (const rid in owner) {
+      const fA = owner[rid];
+      if (!adj[fA]) adj[fA] = new Set();
+      for (const nid of (BY_ID[rid]?.neighbors || [])) {
+        const fB = owner[nid];
+        if (fB && fB !== fA) adj[fA].add(fB);
+      }
+    }
+    const fids = Object.keys(adj).sort((a, b) => (counts[b] || 0) - (counts[a] || 0));
+    let changed = false;
+    for (const fA of fids) {
+      const myCol = fColor[fA];
+      const conflict = [...adj[fA]].some(fB => fColor[fB] === myCol);
+      if (!conflict) continue;
+      const usedByNeighbors = new Set([...adj[fA]].map(fB => fColor[fB]));
+      // Keep the larger faction's color; only recolor if a larger neighbor already holds myCol
+      const largerHasSame = [...adj[fA]].some(fB => fColor[fB] === myCol && (counts[fB] || 0) >= (counts[fA] || 0));
+      if (!largerHasSame) continue;
+      const nextCol = PALETTE.find(c => !usedByNeighbors.has(c));
+      if (nextCol && nextCol !== myCol) {
+        fColor[fA] = nextCol;
+        changed = true;
+      }
+    }
+    return changed;
+  }
 
   // State
   let mode = 'play'; // 'play' | 'sim'
@@ -431,6 +487,8 @@
   let h2hPickSide = 'A';
   let h2hQuery = '';
   let recordsSubTab = 'hofCards'; // 'power1' | 'battle1' | 'hofCards'
+  let confirmWipeStep = false;
+  let dataStatusMsg = '';
 
   const HOF_KEY = 'korea_dice_hof_v1';
   function loadHallOfFame() {
@@ -909,6 +967,7 @@
       tournament = s.tournament || null;
       if (tournament) { tournament.drawing = false; tournament.drawCand = null; }
       battle = s.battle || null;
+      if (battle) { battle.rollingDice = false; battle.rollValA = null; battle.rollValB = null; }
       if (phase === 'pickB') phase = 'ready';
       pendingMatch = null;
       const loadedCounts = getCounts();
@@ -916,10 +975,12 @@
         initTournament(loadedCounts);
       }
       rolling = false;
+      document.body.classList.remove('is-rolling');
       pickStatusText = '';
       mode = 'play';
       const btnPlayEl = document.getElementById('btnPlayMode');
       if (btnPlayEl) btnPlayEl.classList.add('active');
+      try { fixAdjacentColorCollisions(); } catch (e) {}
       rebuildTerritoryLayers();
       if (phase === 'battle' && battle) focusPair(battle.attF, battle.defF);
       else focusAll();
@@ -937,10 +998,11 @@
     activeSubView = null;
     day = 1; battle = null; logs = []; rankHistory = []; battleLog = []; maxPctByCity = {}; tournament = null; rolling = false; pickStatusText = ''; pendingMatch = null; selectedChartFid = null;
     owner = {}; fName = {}; fColor = {}; fStreak = {};
+    const initCols = assignGraphColors(REGIONS);
     REGIONS.forEach((r, idx) => {
       owner[r.id] = r.id;
       fName[r.id] = r.name;
-      fColor[r.id] = PALETTE[idx % PALETTE.length];
+      fColor[r.id] = initCols[r.id] || PALETTE[idx % PALETTE.length];
       fStreak[r.id] = 0;
       maxPctByCity[r.id] = ((AREA_BY_ID[r.id] || 0) / TOTAL_AREA) * 100;
     });
@@ -1116,11 +1178,11 @@
     const streakBonusB = getStreakBonus(defF);
     const multB = Math.round((baseMultB + streakBonusB) * 10) / 10;
 
-    // Extra Dice Chance strictly when size-based baseMult gap >= 0.2x (excluding streak bonus)
+    // Extra Dice Chance strictly when size-based baseMult gap >= 0.3x (excluding streak bonus)
     const baseA10 = Math.round(baseMultA * 10);
     const baseB10 = Math.round(baseMultB * 10);
-    const extraA = (baseB10 - baseA10) >= 2;
-    const extraB = (baseA10 - baseB10) >= 2;
+    const extraA = (baseB10 - baseA10) >= 3;
+    const extraB = (baseA10 - baseB10) >= 3;
     const countA = extraA ? 4 : 3;
     const countB = extraB ? 4 : 3;
 
@@ -1285,7 +1347,7 @@
     if (battle.upset) tagParts.push('🔥업셋');
     if (battle.underdog) tagParts.push('🐶언더독');
     const tag = tagParts.length ? `[${tagParts.join('·')}!] ` : '🎲 ';
-    const curTourneyInfo = tournament ? getNextTournamentMatch() : null;
+    const curTourneyInfo = tournament ? getCurrentTournamentMatch() : null;
     const tourneyLabel = curTourneyInfo ? curTourneyInfo.label.replace(/^🏆\s*/, '') : null;
     const roundStr = tourneyLabel || `${day}회차`;
     logs.unshift(`${tag}[${roundStr}] ${fName[winnerF]}(${winRankBefore}위) → ${fName[loserF]}(${loseRankBefore}위) 흡수 ${rankNote}${streakNote}`);
@@ -1404,9 +1466,13 @@
     document.body.classList.add('is-rolling');
     const pool = tournament.pool;
     const picked = pool[Math.floor(Math.random() * pool.length)];
-    const ticks = pool.length === 1 ? 4 : 14;
-    runEasingTicks(ticks, 75, 18, (t) => {
-      const cand = (t === ticks - 1) ? picked : pool[Math.floor(Math.random() * pool.length)];
+    const ticks = pool.length === 1 ? 5 : 18;
+    runEasingTicks(ticks, 110, 16, (t) => {
+      let cand = (t === ticks - 1) ? picked : pool[Math.floor(Math.random() * pool.length)];
+      if (t !== ticks - 1 && pool.length > 1 && cand === tournament.drawCand) {
+        const alt = pool.filter(id => id !== tournament.drawCand);
+        cand = alt[Math.floor(Math.random() * alt.length)];
+      }
       tournament.drawCand = cand;
       setMapHighlight(cand, null);
       render();
@@ -1455,6 +1521,7 @@
       const p = pathEls[r.id];
       if (p) { p.style.transitionDuration = ''; p.style.transitionDelay = ''; p.style.transitionTimingFunction = ''; }
     });
+    fixAdjacentColorCollisions();
     rebuildTerritoryLayers();
     const lastWinner = battle ? battle.winnerF : null;
     const lastLoser = battle ? battle.loserF : null;
@@ -1994,7 +2061,7 @@
         </div>`;
 
       const h2h = getHeadToHead(battle.attF, battle.defF);
-      const isRival = h2h.total >= 3;
+      const isRival = h2h.total >= 5;
       const h2hHtml = `
         <div style="display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;padding:4px 10px;border-radius:8px;background:${isRival ? 'rgba(249,115,22,0.14)' : 'rgba(15,23,42,0.55)'};border:1px solid ${isRival ? 'rgba(249,115,22,0.5)' : 'rgba(255,255,255,0.08)'};font-size:11px;font-weight:700;color:var(--muted)">
           ${isRival ? `<span style="padding:1px 6px;border-radius:999px;background:linear-gradient(135deg,#f97316,#dc2626);color:#fff;font-size:10px;font-weight:900">🔥 숙적</span>` : ''}
@@ -3363,7 +3430,7 @@
         const isB = r.id === regB.id;
         const vsCount = h2hWithAnchorCount[r.id] || 0;
         const hasHistory = vsCount > 0 && r.id !== h2hAnchor.id;
-        const isRivalChip = vsCount >= 3 && r.id !== h2hAnchor.id;
+        const isRivalChip = vsCount >= 5 && r.id !== h2hAnchor.id;
         const bg = isA ? 'rgba(239,68,68,0.22)' : isB ? 'rgba(59,130,246,0.22)' : isRivalChip ? 'rgba(249,115,22,0.18)' : hasHistory ? 'rgba(250,204,21,0.16)' : 'rgba(15,23,42,0.75)';
         const bd = isA ? '#ef4444' : isB ? '#3b82f6' : isRivalChip ? 'rgba(249,115,22,0.75)' : hasHistory ? 'rgba(250,204,21,0.6)' : 'rgba(255,255,255,0.12)';
         const col = isA ? '#fca5a5' : isB ? '#93c5fd' : isRivalChip ? '#fdba74' : hasHistory ? '#fde047' : '#94a3b8';
@@ -3373,7 +3440,7 @@
         return `<button type="button" data-h2h-city="${r.id}" style="padding:5px 9px;border-radius:999px;border:1px solid ${bd};background:${bg};color:${col};font-size:11.5px;font-weight:700;cursor:pointer">${tag}${rivalMark}${r.name}${cntTag}</button>`;
       }).join('');
 
-      const isRivalPair = !sameCity && totGames >= 3;
+      const isRivalPair = !sameCity && totGames >= 5;
       html += `
         <div class="card" style="gap:8px;border-color:${isRivalPair ? 'rgba(249,115,22,0.55)' : 'rgba(250,204,21,0.35)'}">
           <div style="display:grid;grid-template-columns:1fr auto 1fr;gap:6px;align-items:center">
@@ -3850,7 +3917,28 @@
           </div>
           <div style="display:flex;flex-direction:column;gap:8px">${hofRows}</div>
         </div>
-        ${backupBtnHtml}`;
+        ${backupBtnHtml}
+        <div class="card" style="gap:8px;border-color:rgba(56,189,248,0.28)">
+          <div class="card-title"><span>💾 데이터 내보내기 · 불러오기 · 초기화</span></div>
+          <div class="card-sub">APK 앱 ↔ 피클 미니앱 간에 진행 상태와 모든 시즌 기록을 .json 파일로 옮길 수 있습니다.</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <button type="button" class="btn btn-slate" id="btnExportSave">📤 저장 내보내기</button>
+            <button type="button" class="btn btn-slate" id="btnImportSave">📥 저장 불러오기</button>
+            <input type="file" id="importSaveFile" accept=".json,application/json" style="display:none" />
+          </div>
+          ${dataStatusMsg ? `<div style="font-size:11.5px;font-weight:700;color:#86efac;padding:4px 2px">${dataStatusMsg}</div>` : ''}
+          ${!confirmWipeStep ? `
+            <button type="button" class="btn btn-ghost" id="btnWipePrompt" style="border-color:rgba(239,68,68,0.45);color:#fca5a5">🗑️ 모든 기록 싹 다 초기화</button>
+          ` : `
+            <div style="padding:10px;border-radius:10px;background:rgba(239,68,68,0.14);border:1.5px solid rgba(239,68,68,0.6);display:flex;flex-direction:column;gap:8px">
+              <div style="font-size:12px;font-weight:800;color:#fecaca;line-height:1.45">⚠️ 정말 모든 시즌·역대 기록과 진행 중인 판을 전부 삭제할까요? 삭제 후에는 되돌릴 수 없습니다!</div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+                <button type="button" class="btn btn-ghost" id="btnWipeCancel">취소</button>
+                <button type="button" class="btn btn-red" id="btnWipeConfirm">네, 전부 삭제</button>
+              </div>
+            </div>
+          `}
+        </div>`;
     }
 
     sub.innerHTML = html;
@@ -3872,6 +3960,88 @@
     });
     const bRest = document.getElementById('btnRestoreBackup');
     if (bRest) bRest.addEventListener('click', restoreFromBackup);
+    const bExport = document.getElementById('btnExportSave');
+    if (bExport) bExport.addEventListener('click', () => {
+      try {
+        const payload = {
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          data: {
+            korea_dice_conquest_v1: localStorage.getItem('korea_dice_conquest_v1'),
+            korea_dice_conquest_backup_v1: localStorage.getItem('korea_dice_conquest_backup_v1'),
+            korea_dice_hof_v1: localStorage.getItem('korea_dice_hof_v1'),
+            korea_dice_bgm_v1: localStorage.getItem('korea_dice_bgm_v1')
+          }
+        };
+        const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'korea-dice-save.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        dataStatusMsg = '✅ korea-dice-save.json 파일을 내보냈습니다!';
+        renderSubPage();
+      } catch (err) {
+        dataStatusMsg = '❌ 내보내기 중 오류가 발생했습니다.';
+        renderSubPage();
+      }
+    });
+    const bImport = document.getElementById('btnImportSave');
+    const fImport = document.getElementById('importSaveFile');
+    if (bImport && fImport) {
+      bImport.addEventListener('click', () => fImport.click());
+      fImport.addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const parsed = JSON.parse(String(reader.result || '{}'));
+            const d = parsed.data || parsed;
+            if (!d || (d.korea_dice_conquest_v1 == null && d.korea_dice_hof_v1 == null)) {
+              dataStatusMsg = '❌ 올바른 저장 파일이 아닙니다.';
+              renderSubPage();
+              return;
+            }
+            ['korea_dice_conquest_v1', 'korea_dice_conquest_backup_v1', 'korea_dice_hof_v1', 'korea_dice_bgm_v1'].forEach(k => {
+              if (typeof d[k] === 'string') localStorage.setItem(k, d[k]);
+            });
+            localStorage.setItem('korea_dice_seeded_v1', '1');
+            hallOfFame = loadHof();
+            if (!loadState()) initGame(false);
+            dataStatusMsg = '✅ 저장 데이터를 성공적으로 불러왔습니다!';
+            confirmWipeStep = false;
+            render();
+            renderSubPage();
+          } catch (err) {
+            dataStatusMsg = '❌ 파일 읽기에 실패했습니다.';
+            renderSubPage();
+          }
+        };
+        reader.readAsText(file);
+      });
+    }
+    const bWipePrompt = document.getElementById('btnWipePrompt');
+    if (bWipePrompt) bWipePrompt.addEventListener('click', () => { confirmWipeStep = true; dataStatusMsg = ''; renderSubPage(); });
+    const bWipeCancel = document.getElementById('btnWipeCancel');
+    if (bWipeCancel) bWipeCancel.addEventListener('click', () => { confirmWipeStep = false; renderSubPage(); });
+    const bWipeConfirm = document.getElementById('btnWipeConfirm');
+    if (bWipeConfirm) bWipeConfirm.addEventListener('click', () => {
+      try {
+        localStorage.removeItem('korea_dice_conquest_v1');
+        localStorage.removeItem('korea_dice_conquest_backup_v1');
+        localStorage.removeItem('korea_dice_hof_v1');
+        localStorage.setItem('korea_dice_seeded_v1', '1');
+      } catch (err) {}
+      hallOfFame = [];
+      confirmWipeStep = false;
+      dataStatusMsg = '✅ 모든 시즌·역대 기록과 진행 판을 초기화했습니다.';
+      initGame(false);
+      renderSubPage();
+    });
     sub.querySelectorAll('.b-slot[data-seed-fid]').forEach(el => {
       el.addEventListener('click', () => {
         const key = el.getAttribute('data-bracket-key');
